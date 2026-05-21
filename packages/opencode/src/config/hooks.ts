@@ -43,7 +43,7 @@ export type EventName = Schema.Schema.Type<typeof EventName>
 const commonFields = {
   if: Schema.optional(Schema.String).annotate({
     description:
-      "Filter expression using opencode's permission rule syntax (e.g. 'Bash(git:*)'). Hook only runs when the event target matches.",
+      "Filter expression using Claude-Code-style pattern syntax (e.g. 'Bash(git:*)' for Bash, bare tool name for others). Hook only runs when the event target matches.",
   }),
   timeout: Schema.optional(PositiveInt).annotate({
     description: "Timeout in milliseconds for the hook to complete. Defaults to 60000 when consumed.",
@@ -132,10 +132,15 @@ export const Info = Schema.Record(EventName, Schema.optional(Schema.mutable(Sche
 export type Info = Schema.Schema.Type<typeof Info>
 
 // Prompt and agent hooks need session/messageID context that only PreToolUse,
-// PostToolUse, and PermissionRequest provide. The dispatcher defers to this
-// allowlist; schema parsing accepts all combinations so users see a soft
-// warning instead of a hard error.
-const PROMPT_AGENT_ALLOWED: ReadonlySet<EventName> = new Set(["PreToolUse", "PostToolUse", "PermissionRequest"])
+// PostToolUse, PostToolUseFailure, and PermissionRequest provide. The
+// dispatcher defers to this allowlist; schema parsing accepts all
+// combinations so users see a soft warning instead of a hard error.
+const PROMPT_AGENT_ALLOWED: ReadonlySet<EventName> = new Set([
+  "PreToolUse",
+  "PostToolUse",
+  "PostToolUseFailure",
+  "PermissionRequest",
+])
 
 export function isPromptOrAgentEventAllowed(event: EventName): boolean {
   return PROMPT_AGENT_ALLOWED.has(event)

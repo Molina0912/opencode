@@ -254,6 +254,11 @@ export const layer = Layer.effect(
         // Cache `hasHooks` per event at plugin init so the hot paths
         // (chat.message, tool.execute.before) don't pay an Effect-bridge
         // round trip on every call when no declarative hooks are configured.
+        //
+        // NOTE: This cache is built once from the merged config at init and
+        // is intentionally not invalidated. v1 has no config hot-reload; if
+        // hot-reload lands the cache must be recomputed (or replaced with a
+        // lazy lookup) so newly configured events register their handlers.
         const hookEventCache = new Map<ConfigHooks.EventName, boolean>()
         for (const event of ConfigHooks.HOOK_EVENTS) {
           hookEventCache.set(event, !!cfg.hooks?.[event]?.length)
@@ -289,6 +294,21 @@ export const layer = Layer.effect(
             Effect.sync(() => {
               for (const hook of hooks) {
                 void hook["event"]?.({ event: input as any })
+              }
+              // Forward hook asyncRewake errors to Session.Event.Error so the
+              // UI / logs can react. The publish lives here (not inside the
+              // Hooks layer) to keep `@/hooks` free of any session schema
+              // dependency, which would create a Permission → Hooks → Session
+              // → Permission import cycle.
+              if (input.type === "hook.asyncRewakeError") {
+                const props = input.properties as { event?: string; stderr?: string }
+                bridge.fork(
+                  bus.publish(Session.Event.Error, {
+                    error: new NamedError.Unknown({
+                      message: `hooks.${props.event ?? "unknown"}: ${props.stderr ?? ""}`,
+                    }).toObject(),
+                  }),
+                )
               }
               // Hook dispatch runs in a detached fiber so the event delivery
               // loop stays as fast as the original `Effect.sync` version. Tests
@@ -373,13 +393,17 @@ function busEventToHookName(type: string, props: any): readonly ConfigHooks.Even
       return ["SessionStart"]
     case "session.error":
       return ["StopFailure", "Notification"]
-    case "session.updated":
-      return props?.info?.time?.completed ? ["Stop"] : undefined
+    case "session.idle":
+      // `Session.Event.Idle` (status.ts) is the actual signal for assistant
+      // turn completion. The original `session.updated` gate read a non-existent
+      // `info.time.completed` field and so never fired.
+      return ["Stop"]
     case "session.compacted":
       return ["PostCompact"]
-    case "permission.asked":
-      return ["PermissionRequest"]
     case "permission.replied":
+      // PermissionRequest is dispatched inline from `permission.ask` so a
+      // hook block can actually deny the request. Only the rejection event
+      // remains on the bus subscription path.
       return props?.reply === "reject" ? ["PermissionDenied"] : undefined
     case "server.instance.disposed":
       return ["SessionEnd"]
@@ -414,12 +438,6 @@ function hookInputForBusEvent(event: ConfigHooks.EventName, props: any): HooksSe
         matcherTarget: "*",
         ifTarget: "*",
         payload: { session_id: props.sessionID, summary: props.summary },
-      }
-    case "PermissionRequest":
-      return {
-        matcherTarget: "*",
-        ifTarget: "*",
-        payload: { session_id: props.sessionID, permission: props },
       }
     case "PermissionDenied":
       return {

@@ -207,6 +207,27 @@ export const layer = Layer.effect(
         if (error instanceof Permission.RejectedError || error instanceof Question.RejectedError) {
           ctx.blocked = ctx.shouldBreak
         }
+        // Fire `tool.execute.after` with the error encoded in `metadata.error`
+        // so the declarative-hooks synthetic plugin's failure branch
+        // (PostToolUseFailure / SubagentStop) actually runs. The SDK normally
+        // skips this trigger on tool failure because the failure short-circuits
+        // the `Effect.gen` in `session/tools.ts`.
+        yield* plugin
+          .trigger(
+            "tool.execute.after",
+            {
+              tool: match.part.tool,
+              sessionID: match.part.sessionID,
+              callID: match.part.callID,
+              args: match.part.state.input,
+            },
+            {
+              title: match.part.tool,
+              output: errorMessage(error),
+              metadata: { error: errorMessage(error) },
+            },
+          )
+          .pipe(Effect.catchCause(() => Effect.void))
         yield* settleToolCall(toolCallID)
         return true
       })

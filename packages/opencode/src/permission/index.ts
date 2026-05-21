@@ -2,6 +2,7 @@ import { Bus } from "@/bus"
 import { BusEvent } from "@/bus/bus-event"
 import { ConfigPermission } from "@/config/permission"
 import { InstanceState } from "@/effect/instance-state"
+import { Hooks } from "@/hooks"
 import { ProjectID } from "@/project/schema"
 import { MessageID, SessionID } from "@/session/schema"
 import { PermissionTable } from "@/session/session.sql"
@@ -141,6 +142,7 @@ export const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const bus = yield* Bus.Service
+    const hooks = yield* Hooks.Service
     const state = yield* InstanceState.make<State>(
       Effect.fn("Permission.state")(function* (ctx) {
         const row = Database.use((db) =>
@@ -193,6 +195,20 @@ export const layer = Layer.effect(
         always: request.always,
         tool: request.tool,
       }
+      // Give declarative `PermissionRequest` hooks a chance to allow or deny
+      // the request synchronously, before the user is prompted. The hook
+      // bridge dispatches through Hooks.Service so the result actually
+      // affects control flow (the prior bus-subscription path discarded it).
+      const hookResult = yield* hooks.dispatch("PermissionRequest", {
+        matcherTarget: request.permission,
+        ifTarget: request.permission,
+        payload: { session_id: request.sessionID, permission: info },
+      })
+      if (hookResult.permissionDecision === "deny" || hookResult.blocked) {
+        return yield* new RejectedError()
+      }
+      if (hookResult.permissionDecision === "allow") return
+
       log.info("asking", { id, permission: info.permission, patterns: info.patterns })
 
       const deferred = yield* Deferred.make<void, RejectedError | CorrectedError>()
@@ -303,6 +319,6 @@ export function disabled(tools: string[], ruleset: Ruleset): Set<string> {
   return PermissionV2.disabled(tools, ruleset)
 }
 
-export const defaultLayer = layer.pipe(Layer.provide(Bus.layer))
+export const defaultLayer = layer.pipe(Layer.provide(Hooks.defaultLayer), Layer.provide(Bus.layer))
 
 export * as Permission from "."

@@ -1,16 +1,15 @@
 export * as Hooks from "."
 
-import { Context, Effect, Layer } from "effect"
+import { Context, Effect, Layer, Schema } from "effect"
 import { Wildcard } from "@opencode-ai/core/util/wildcard"
 import * as Log from "@opencode-ai/core/util/log"
-import { NamedError } from "@opencode-ai/core/util/error"
 import { Bus } from "@/bus"
+import { BusEvent } from "@/bus/bus-event"
 import { Config } from "@/config/config"
 import { ConfigHooks } from "@/config/hooks"
 import { EffectBridge } from "@/effect/bridge"
 import { InstanceState } from "@/effect/instance-state"
 import { serviceUse } from "@/effect/service-use"
-import { Session } from "@/session/session"
 import { execute as executeCommand } from "./executors/command"
 import { execute as executeHttp } from "./executors/http"
 import { execute as executePrompt } from "./executors/prompt"
@@ -21,6 +20,21 @@ export type { DispatchResult } from "./shared"
 export { defaultResult, mergeResult, TIMEOUT_DEFAULT } from "./shared"
 
 const log = Log.create({ service: "hooks" })
+
+// Bus event published when an asyncRewake command hook exits non-zero. The
+// Plugin layer subscribes to this and forwards it as a Session.Event.Error
+// for UI consumers; defining the event here keeps the Hooks module free of
+// any @/session/session import (which would create a circular import once
+// Permission depends on Hooks).
+export const Event = {
+  AsyncRewakeError: BusEvent.define(
+    "hook.asyncRewakeError",
+    Schema.Struct({
+      event: Schema.String,
+      stderr: Schema.String,
+    }),
+  ),
+}
 
 // Input passed to dispatch. The synthetic plugin and bus subscription compute
 // these targets at the call site since they have the most context about the
@@ -53,14 +67,24 @@ export const use = serviceUse(Service)
 
 type State = {
   // Per-instance set of `once` hooks that have already executed; subsequent
-  // dispatches for these objects are skipped.
-  fired: Set<ConfigHooks.Hook>
+  // dispatches for these hooks are skipped. Keyed by a JSON-stable hash so
+  // a future config hot-reload that produces a freshly decoded copy of the
+  // same logical hook still hits the cache.
+  fired: Set<string>
+}
+
+function onceKey(event: ConfigHooks.EventName, matcherIndex: number, hookIndex: number, hook: ConfigHooks.Hook): string {
+  return `${event}::${matcherIndex}::${hookIndex}::${JSON.stringify(hook)}`
 }
 
 // Build the matcher-evaluation list: filter the event's matcher list down to
 // entries whose `matcher` field globs against the matcherTarget. Unset
 // `matcher` matches every target.
-function selectMatchers(matchers: readonly ConfigHooks.Matcher[], target: string): ConfigHooks.Matcher[] {
+//
+// Exported for tests (test/hooks/matcher.test.ts) so the same predicate the
+// dispatcher uses is what the test asserts against; reverting this helper
+// would fail the test.
+export function selectMatchers(matchers: readonly ConfigHooks.Matcher[], target: string): ConfigHooks.Matcher[] {
   return matchers.filter((m) => {
     if (!m.matcher || m.matcher === "*") return true
     return Wildcard.match(target, m.matcher)
@@ -83,7 +107,7 @@ export const layer = Layer.effect(
 
     const state = yield* InstanceState.make<State>(
       Effect.fn("Hooks.state")(function* () {
-        return { fired: new Set<ConfigHooks.Hook>() }
+        return { fired: new Set<string>() }
       }),
     )
 
@@ -101,8 +125,11 @@ export const layer = Layer.effect(
       let merged = defaultResult()
 
       for (const matcher of matched) {
-        for (const hook of matcher.hooks) {
-          if (hook.once && s.fired.has(hook)) continue
+        const matcherIndex = eventConfig.indexOf(matcher)
+        for (let hookIndex = 0; hookIndex < matcher.hooks.length; hookIndex++) {
+          const hook = matcher.hooks[hookIndex]
+          const key = hook.once ? onceKey(event, matcherIndex, hookIndex, hook) : ""
+          if (hook.once && s.fired.has(key)) continue
 
           if (!evaluateIf(hook, input.ifTarget)) continue
 
@@ -113,7 +140,7 @@ export const layer = Layer.effect(
 
           const result = yield* runHook(event, hook, input, bridge, bus)
 
-          if (hook.once) s.fired.add(hook)
+          if (hook.once) s.fired.add(key)
 
           merged = mergeResult(merged, result)
 
@@ -149,14 +176,11 @@ function runHook(
         hook,
         payload: input.payload,
         onAsyncRewakeError: (stderr) => {
-          // Surface command failures from asyncRewake hooks back through the
-          // session bus so the UI / logs can react. The model rewake itself
-          // is deferred for v1; this matches design_decisions.deferred_v1.
-          bridge.fork(
-            bus.publish(Session.Event.Error, {
-              error: new NamedError.Unknown({ message: `hooks.${event}: ${stderr}` }).toObject(),
-            }),
-          )
+          // Surface command failures from asyncRewake hooks via the
+          // hook-specific bus event. The Plugin layer subscribes and
+          // forwards to Session.Event.Error for the UI; doing the publish
+          // here keeps Hooks free of any session schema dependency.
+          bridge.fork(bus.publish(Event.AsyncRewakeError, { event, stderr }))
         },
       })
     }

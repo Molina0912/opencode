@@ -6,6 +6,11 @@ import type { DispatchInput, DispatchResult } from "@/hooks"
 
 const log = Log.create({ service: "plugin.hooks" })
 
+// TaskTool.id is the literal "task". Hard-coded here to avoid importing
+// from packages/opencode/src/tool/task.ts (which would pull in the entire
+// session/llm/agent runtime just for a string constant).
+const TASK_TOOL_ID = "task"
+
 export type DispatchFn = (event: ConfigHooks.EventName, input: DispatchInput) => Promise<DispatchResult>
 export type HasHooksFn = (event: ConfigHooks.EventName) => boolean
 
@@ -23,58 +28,94 @@ export function make(dispatch: DispatchFn, hasHooks: HasHooksFn): PluginInstance
   return async () => {
     const result: PluginHooks = {}
 
-    if (hasHooks("PreToolUse")) {
+    if (hasHooks("PreToolUse") || hasHooks("SubagentStart")) {
       result["tool.execute.before"] = async (input, output) => {
         const tool = input.tool
         const args = output.args
         const ifTarget = buildIfTarget(tool, args)
-        const dispatched = await dispatch("PreToolUse", {
-          matcherTarget: tool,
-          ifTarget,
-          payload: {
-            session_id: input.sessionID,
-            tool_name: tool,
-            tool_input: args,
-          },
-        })
+        const isTask = tool === TASK_TOOL_ID
+        if (hasHooks("PreToolUse")) {
+          const dispatched = await dispatch("PreToolUse", {
+            matcherTarget: tool,
+            ifTarget,
+            payload: {
+              session_id: input.sessionID,
+              tool_name: tool,
+              tool_input: args,
+            },
+          })
 
-        applyToolUpdates(dispatched, output)
+          applyToolUpdates(dispatched, output)
 
-        if (dispatched.blocked || dispatched.permissionDecision === "deny") {
-          throw new Permission.RejectedError()
+          if (dispatched.blocked || dispatched.permissionDecision === "deny") {
+            throw new Permission.RejectedError()
+          }
+        }
+        // SubagentStart fires alongside PreToolUse for the task tool. The
+        // matcher is the tool name ("task") so users can scope hooks to it.
+        if (isTask && hasHooks("SubagentStart")) {
+          const dispatched = await dispatch("SubagentStart", {
+            matcherTarget: tool,
+            ifTarget,
+            payload: {
+              session_id: input.sessionID,
+              tool_name: tool,
+              tool_input: args,
+            },
+          })
+          if (dispatched.blocked || dispatched.permissionDecision === "deny") {
+            throw new Permission.RejectedError()
+          }
         }
       }
     }
 
-    if (hasHooks("PostToolUse") || hasHooks("PostToolUseFailure")) {
+    if (hasHooks("PostToolUse") || hasHooks("PostToolUseFailure") || hasHooks("SubagentStop")) {
       result["tool.execute.after"] = async (input, output) => {
         const tool = input.tool
         const metadata = output?.metadata
         const failed = !!(metadata && (metadata as { error?: unknown }).error)
         const event: ConfigHooks.EventName = failed ? "PostToolUseFailure" : "PostToolUse"
-        if (!hasHooks(event)) return
         const ifTarget = buildIfTarget(tool, input.args)
-        const dispatched = await dispatch(event, {
-          matcherTarget: tool,
-          ifTarget,
-          payload: {
-            session_id: input.sessionID,
-            tool_name: tool,
-            tool_input: input.args,
-            tool_response: output
-              ? {
-                  title: output.title,
-                  output: output.output,
-                  metadata: output.metadata,
-                }
-              : undefined,
-          },
-        })
+        const toolResponse = output
+          ? {
+              title: output.title,
+              output: output.output,
+              metadata: output.metadata,
+            }
+          : undefined
+        if (hasHooks(event)) {
+          const dispatched = await dispatch(event, {
+            matcherTarget: tool,
+            ifTarget,
+            payload: {
+              session_id: input.sessionID,
+              tool_name: tool,
+              tool_input: input.args,
+              tool_response: toolResponse,
+            },
+          })
 
-        if (dispatched.additionalContext) {
-          log.info("hook supplied additionalContext for PostToolUse", {
-            tool,
-            length: dispatched.additionalContext.length,
+          if (dispatched.additionalContext) {
+            log.info("hook supplied additionalContext for PostToolUse", {
+              tool,
+              length: dispatched.additionalContext.length,
+            })
+          }
+        }
+        // SubagentStop fires alongside PostToolUse/PostToolUseFailure for the
+        // task tool, regardless of success/failure.
+        if (tool === TASK_TOOL_ID && hasHooks("SubagentStop")) {
+          await dispatch("SubagentStop", {
+            matcherTarget: tool,
+            ifTarget,
+            payload: {
+              session_id: input.sessionID,
+              tool_name: tool,
+              tool_input: input.args,
+              tool_response: toolResponse,
+              failed,
+            },
           })
         }
       }
@@ -95,27 +136,6 @@ export function make(dispatch: DispatchFn, hasHooks: HasHooksFn): PluginInstance
             prompt: text,
           },
         })
-      }
-    }
-
-    if (hasHooks("PermissionRequest")) {
-      result["permission.ask"] = async (input, output) => {
-        const dispatched = await dispatch("PermissionRequest", {
-          matcherTarget: "*",
-          ifTarget: "*",
-          payload: {
-            session_id: input.sessionID,
-            permission: input,
-          },
-        })
-        if (dispatched.permissionDecision === "deny" || dispatched.blocked) {
-          output.status = "deny"
-          return
-        }
-        if (dispatched.permissionDecision === "allow") {
-          output.status = "allow"
-          return
-        }
       }
     }
 
