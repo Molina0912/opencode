@@ -9,6 +9,7 @@ import { disposeAllInstances, provideInstance, tmpdirScoped } from "../fixture/f
 import { testEffect } from "../lib/effect"
 
 const { Plugin } = await import("../../src/plugin/index")
+const { Hooks } = await import("../../src/hooks")
 const { PluginLoader } = await import("../../src/plugin/loader")
 const { readPackageThemes } = await import("../../src/plugin/shared")
 const { Bus } = await import("../../src/bus")
@@ -46,6 +47,7 @@ function load(dir: string, flags?: Parameters<typeof RuntimeFlags.layer>[0]) {
     }).pipe(
       Effect.provide(
         Plugin.layer.pipe(
+          Layer.provide(Hooks.layer),
           Layer.provide(Bus.layer),
           Layer.provide(RuntimeFlags.layer({ disableDefaultPlugins: true, ...flags })),
           Layer.provide(

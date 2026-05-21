@@ -21,6 +21,7 @@ export type Event =
   | EventPermissionReplied
   | EventSessionDiff
   | EventSessionError
+  | EventSessionCompacted
   | EventQuestionAsked
   | EventQuestionReplied
   | EventQuestionRejected
@@ -31,7 +32,6 @@ export type Event =
   | EventMcpBrowserOpenFailed
   | EventCommandExecuted
   | EventProjectUpdated
-  | EventSessionCompacted
   | EventVcsBranchUpdated
   | EventWorkspaceReady
   | EventWorkspaceFailed
@@ -822,6 +822,7 @@ export type GlobalEvent = {
     | EventPermissionReplied
     | EventSessionDiff
     | EventSessionError
+    | EventSessionCompacted
     | EventQuestionAsked
     | EventQuestionReplied
     | EventQuestionRejected
@@ -832,7 +833,6 @@ export type GlobalEvent = {
     | EventMcpBrowserOpenFailed
     | EventCommandExecuted
     | EventProjectUpdated
-    | EventSessionCompacted
     | EventVcsBranchUpdated
     | EventWorkspaceReady
     | EventWorkspaceFailed
@@ -1164,6 +1164,112 @@ export type McpRemoteConfig = {
  */
 export type LayoutConfig = "auto" | "stretch"
 
+export type HookCommand = {
+  /**
+   * Run a shell command and parse its stdout for control flow.
+   */
+  type: "command"
+  /**
+   * Shell command to execute.
+   */
+  command: string
+  shell?: string
+  async?: boolean
+  asyncRewake?: boolean
+  if?: string
+  timeout?: number
+  statusMessage?: string
+  once?: boolean
+}
+
+export type HookPrompt = {
+  /**
+   * Run a one-shot LLM prompt and parse its output for control flow.
+   */
+  type: "prompt"
+  /**
+   * Prompt template; '$ARGUMENTS' is substituted with the JSON payload.
+   */
+  prompt: string
+  model?: string
+  if?: string
+  timeout?: number
+  statusMessage?: string
+  once?: boolean
+}
+
+export type HookHttp = {
+  /**
+   * POST the JSON payload to a URL and parse the response body.
+   */
+  type: "http"
+  /**
+   * URL to POST to.
+   */
+  url: string
+  headers?: {
+    [key: string]: string
+  }
+  allowedEnvVars?: Array<string>
+  if?: string
+  timeout?: number
+  statusMessage?: string
+  once?: boolean
+}
+
+export type HookAgent = {
+  /**
+   * Spawn a sub-agent to handle the event.
+   */
+  type: "agent"
+  /**
+   * Prompt template sent as the user message.
+   */
+  prompt: string
+  model?: string
+  if?: string
+  timeout?: number
+  statusMessage?: string
+  once?: boolean
+}
+
+export type Hook = HookCommand | HookPrompt | HookHttp | HookAgent
+
+export type HookMatcher = {
+  matcher?: string
+  hooks: Array<Hook>
+}
+
+export type HooksConfig = {
+  PreToolUse?: Array<HookMatcher>
+  PostToolUse?: Array<HookMatcher>
+  PostToolUseFailure?: Array<HookMatcher>
+  Notification?: Array<HookMatcher>
+  UserPromptSubmit?: Array<HookMatcher>
+  SessionStart?: Array<HookMatcher>
+  SessionEnd?: Array<HookMatcher>
+  Stop?: Array<HookMatcher>
+  StopFailure?: Array<HookMatcher>
+  SubagentStart?: Array<HookMatcher>
+  SubagentStop?: Array<HookMatcher>
+  PreCompact?: Array<HookMatcher>
+  PostCompact?: Array<HookMatcher>
+  PermissionRequest?: Array<HookMatcher>
+  PermissionDenied?: Array<HookMatcher>
+  Setup?: Array<HookMatcher>
+  TeammateIdle?: Array<HookMatcher>
+  TaskCreated?: Array<HookMatcher>
+  TaskCompleted?: Array<HookMatcher>
+  Elicitation?: Array<HookMatcher>
+  ElicitationResult?: Array<HookMatcher>
+  ConfigChange?: Array<HookMatcher>
+  WorktreeCreate?: Array<HookMatcher>
+  WorktreeRemove?: Array<HookMatcher>
+  InstructionsLoaded?: Array<HookMatcher>
+  CwdChanged?: Array<HookMatcher>
+  FileChanged?: Array<HookMatcher>
+}
+
 export type ImageAttachmentConfig = {
   auto_resize?: boolean
   max_width?: number
@@ -1286,6 +1392,7 @@ export type Config = {
   instructions?: Array<string>
   layout?: LayoutConfig
   permission?: PermissionConfig
+  hooks?: HooksConfig
   tools?: {
     [key: string]: boolean
   }
@@ -2574,6 +2681,15 @@ export type EventSessionError = {
   }
 }
 
+export type EventSessionCompacted = {
+  id: string
+  type: "session.compacted"
+  properties: {
+    sessionID: string
+    summary: string
+  }
+}
+
 export type EventQuestionAsked = {
   id: string
   type: "question.asked"
@@ -2650,14 +2766,6 @@ export type EventProjectUpdated = {
   id: string
   type: "project.updated"
   properties: Project
-}
-
-export type EventSessionCompacted = {
-  id: string
-  type: "session.compacted"
-  properties: {
-    sessionID: string
-  }
 }
 
 export type EventVcsBranchUpdated = {

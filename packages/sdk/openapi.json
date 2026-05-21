@@ -10460,6 +10460,9 @@
             "$ref": "#/components/schemas/EventSessionError"
           },
           {
+            "$ref": "#/components/schemas/EventSessionCompacted"
+          },
+          {
             "$ref": "#/components/schemas/EventQuestionAsked"
           },
           {
@@ -10488,9 +10491,6 @@
           },
           {
             "$ref": "#/components/schemas/EventProjectUpdated"
-          },
-          {
-            "$ref": "#/components/schemas/EventSessionCompacted"
           },
           {
             "$ref": "#/components/schemas/EventVcsBranchUpdated"
@@ -12886,6 +12886,9 @@
                 "$ref": "#/components/schemas/EventSessionError"
               },
               {
+                "$ref": "#/components/schemas/EventSessionCompacted"
+              },
+              {
                 "$ref": "#/components/schemas/EventQuestionAsked"
               },
               {
@@ -12914,9 +12917,6 @@
               },
               {
                 "$ref": "#/components/schemas/EventProjectUpdated"
-              },
-              {
-                "$ref": "#/components/schemas/EventSessionCompacted"
               },
               {
                 "$ref": "#/components/schemas/EventVcsBranchUpdated"
@@ -13808,6 +13808,349 @@
         "enum": ["auto", "stretch"],
         "description": "@deprecated Always uses stretch layout."
       },
+      "HookCommand": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": ["command"],
+            "description": "Run a shell command and parse its stdout for control flow."
+          },
+          "command": {
+            "type": "string",
+            "description": "Shell command to execute."
+          },
+          "shell": {
+            "type": "string"
+          },
+          "async": {
+            "type": "boolean"
+          },
+          "asyncRewake": {
+            "type": "boolean"
+          },
+          "if": {
+            "type": "string"
+          },
+          "timeout": {
+            "type": "integer",
+            "exclusiveMinimum": 0
+          },
+          "statusMessage": {
+            "type": "string"
+          },
+          "once": {
+            "type": "boolean"
+          }
+        },
+        "required": ["type", "command"],
+        "additionalProperties": false
+      },
+      "HookPrompt": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": ["prompt"],
+            "description": "Run a one-shot LLM prompt and parse its output for control flow."
+          },
+          "prompt": {
+            "type": "string",
+            "description": "Prompt template; '$ARGUMENTS' is substituted with the JSON payload."
+          },
+          "model": {
+            "type": "string"
+          },
+          "if": {
+            "type": "string"
+          },
+          "timeout": {
+            "type": "integer",
+            "exclusiveMinimum": 0
+          },
+          "statusMessage": {
+            "type": "string"
+          },
+          "once": {
+            "type": "boolean"
+          }
+        },
+        "required": ["type", "prompt"],
+        "additionalProperties": false
+      },
+      "HookHttp": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": ["http"],
+            "description": "POST the JSON payload to a URL and parse the response body."
+          },
+          "url": {
+            "type": "string",
+            "description": "URL to POST to."
+          },
+          "headers": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "allowedEnvVars": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "if": {
+            "type": "string"
+          },
+          "timeout": {
+            "type": "integer",
+            "exclusiveMinimum": 0
+          },
+          "statusMessage": {
+            "type": "string"
+          },
+          "once": {
+            "type": "boolean"
+          }
+        },
+        "required": ["type", "url"],
+        "additionalProperties": false
+      },
+      "HookAgent": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": ["agent"],
+            "description": "Spawn a sub-agent to handle the event."
+          },
+          "prompt": {
+            "type": "string",
+            "description": "Prompt template sent as the user message."
+          },
+          "model": {
+            "type": "string"
+          },
+          "if": {
+            "type": "string"
+          },
+          "timeout": {
+            "type": "integer",
+            "exclusiveMinimum": 0
+          },
+          "statusMessage": {
+            "type": "string"
+          },
+          "once": {
+            "type": "boolean"
+          }
+        },
+        "required": ["type", "prompt"],
+        "additionalProperties": false
+      },
+      "Hook": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/HookCommand"
+          },
+          {
+            "$ref": "#/components/schemas/HookPrompt"
+          },
+          {
+            "$ref": "#/components/schemas/HookHttp"
+          },
+          {
+            "$ref": "#/components/schemas/HookAgent"
+          }
+        ]
+      },
+      "HookMatcher": {
+        "type": "object",
+        "properties": {
+          "matcher": {
+            "type": "string"
+          },
+          "hooks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Hook"
+            }
+          }
+        },
+        "required": ["hooks"],
+        "additionalProperties": false
+      },
+      "HooksConfig": {
+        "type": "object",
+        "properties": {
+          "PreToolUse": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HookMatcher"
+            }
+          },
+          "PostToolUse": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HookMatcher"
+            }
+          },
+          "PostToolUseFailure": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HookMatcher"
+            }
+          },
+          "Notification": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HookMatcher"
+            }
+          },
+          "UserPromptSubmit": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HookMatcher"
+            }
+          },
+          "SessionStart": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HookMatcher"
+            }
+          },
+          "SessionEnd": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HookMatcher"
+            }
+          },
+          "Stop": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HookMatcher"
+            }
+          },
+          "StopFailure": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HookMatcher"
+            }
+          },
+          "SubagentStart": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HookMatcher"
+            }
+          },
+          "SubagentStop": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HookMatcher"
+            }
+          },
+          "PreCompact": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HookMatcher"
+            }
+          },
+          "PostCompact": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HookMatcher"
+            }
+          },
+          "PermissionRequest": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HookMatcher"
+            }
+          },
+          "PermissionDenied": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HookMatcher"
+            }
+          },
+          "Setup": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HookMatcher"
+            }
+          },
+          "TeammateIdle": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HookMatcher"
+            }
+          },
+          "TaskCreated": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HookMatcher"
+            }
+          },
+          "TaskCompleted": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HookMatcher"
+            }
+          },
+          "Elicitation": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HookMatcher"
+            }
+          },
+          "ElicitationResult": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HookMatcher"
+            }
+          },
+          "ConfigChange": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HookMatcher"
+            }
+          },
+          "WorktreeCreate": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HookMatcher"
+            }
+          },
+          "WorktreeRemove": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HookMatcher"
+            }
+          },
+          "InstructionsLoaded": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HookMatcher"
+            }
+          },
+          "CwdChanged": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HookMatcher"
+            }
+          },
+          "FileChanged": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HookMatcher"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
       "ImageAttachmentConfig": {
         "type": "object",
         "properties": {
@@ -14161,6 +14504,9 @@
           },
           "permission": {
             "$ref": "#/components/schemas/PermissionConfig"
+          },
+          "hooks": {
+            "$ref": "#/components/schemas/HooksConfig"
           },
           "tools": {
             "type": "object",
@@ -18265,6 +18611,34 @@
         "required": ["id", "type", "properties"],
         "additionalProperties": false
       },
+      "EventSessionCompacted": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["session.compacted"]
+          },
+          "properties": {
+            "type": "object",
+            "properties": {
+              "sessionID": {
+                "type": "string",
+                "pattern": "^ses"
+              },
+              "summary": {
+                "type": "string"
+              }
+            },
+            "required": ["sessionID", "summary"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["id", "type", "properties"],
+        "additionalProperties": false
+      },
       "EventQuestionAsked": {
         "type": "object",
         "properties": {
@@ -18498,31 +18872,6 @@
           },
           "properties": {
             "$ref": "#/components/schemas/Project"
-          }
-        },
-        "required": ["id", "type", "properties"],
-        "additionalProperties": false
-      },
-      "EventSessionCompacted": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "type": {
-            "type": "string",
-            "enum": ["session.compacted"]
-          },
-          "properties": {
-            "type": "object",
-            "properties": {
-              "sessionID": {
-                "type": "string",
-                "pattern": "^ses"
-              }
-            },
-            "required": ["sessionID"],
-            "additionalProperties": false
           }
         },
         "required": ["id", "type", "properties"],
