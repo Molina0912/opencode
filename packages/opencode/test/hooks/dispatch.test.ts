@@ -8,6 +8,7 @@ import { EffectFlock } from "@opencode-ai/core/util/effect-flock"
 import fs from "fs/promises"
 import { Bus } from "../../src/bus"
 import { Config } from "../../src/config/config"
+import { EffectBridge } from "../../src/effect/bridge"
 import { Env } from "../../src/env"
 import { RuntimeFlags } from "../../src/effect/runtime-flags"
 import { Plugin } from "../../src/plugin"
@@ -269,4 +270,49 @@ describe("hooks.dispatch via Plugin.trigger('tool.execute.before')", () => {
   // Reference Permission.RejectedError so the import is not tree-shaken in
   // tests that only run the suite via `bun test`.
   void Permission.RejectedError
+
+  it.live("hook block surfaces as Permission.RejectedError instance through run.promise", () =>
+    withProject(
+      async (dir) => {
+        const script = await writeScript(dir, "block.sh", `cat > /dev/null\necho 'no way' >&2\nexit 2`)
+        return {
+          hooksConfig: {
+            PreToolUse: [
+              {
+                matcher: "Bash",
+                hooks: [{ type: "command", command: script }],
+              },
+            ],
+          },
+        }
+      },
+      () =>
+        Effect.gen(function* () {
+          const plugin = yield* Plugin.Service
+          const bridge = yield* EffectBridge.make()
+          // Mirror the wrapping used by session/tools.ts: bridge.promise wraps
+          // Effect.gen → plugin.trigger("tool.execute.before"), and the AI SDK
+          // sees a Promise rejection. The processor's `failToolCall` does an
+          // `error instanceof Permission.RejectedError` check; this asserts
+          // the instance survives the bridge round-trip end-to-end.
+          const caught = yield* Effect.promise(() =>
+            bridge
+              .promise(
+                Effect.gen(function* () {
+                  yield* plugin.trigger(
+                    "tool.execute.before",
+                    { tool: "Bash", sessionID: "ses-test", callID: "call-test" },
+                    { args: { command: "git push --force" } },
+                  )
+                }),
+              )
+              .then(
+                () => undefined as unknown,
+                (err) => err as unknown,
+              ),
+          )
+          expect(caught).toBeInstanceOf(Permission.RejectedError)
+        }),
+    ),
+  )
 })
