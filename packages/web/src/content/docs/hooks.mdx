@@ -45,18 +45,18 @@ The schema accepts every event name listed below. The **Wired in v1** column sho
 | -------------------- | ----------------------------------------------------------------------- | ----------- |
 | `PreToolUse`         | `tool.execute.before` plugin trigger (matcher = tool name)              | yes         |
 | `PostToolUse`        | `tool.execute.after` on success (matcher = tool name)                   | yes         |
-| `PostToolUseFailure` | `tool.execute.after` on failure, plus `Session.Event.Error` from a tool | yes         |
+| `PostToolUseFailure` | `tool.execute.after` on failure (re-fired from `failToolCall`)          | yes         |
 | `Notification`       | `Session.Event.Error` (general) and future notification bus events      | yes         |
 | `UserPromptSubmit`   | `chat.message` plugin trigger (matcher = agent or `*`)                  | yes         |
 | `SessionStart`       | `Session.Event.Created`                                                 | yes         |
 | `SessionEnd`         | `InstanceDisposed` (matched on directory)                               | yes         |
-| `Stop`               | `Session.Event.Updated` where `info.time.completed` is set              | yes         |
+| `Stop`               | `Session.Event.Idle` (assistant turn completion)                        | yes         |
 | `StopFailure`        | `Session.Event.Error`                                                   | yes         |
 | `SubagentStart`      | `tool.execute.before` filtered to TaskTool (matcher = `task`)           | yes         |
-| `SubagentStop`       | `tool.execute.after` filtered to TaskTool                               | yes         |
+| `SubagentStop`       | `tool.execute.after` filtered to TaskTool (matcher = `task`)            | yes         |
 | `PreCompact`         | `experimental.session.compacting` plugin trigger                        | yes         |
 | `PostCompact`        | New `Session.Event.Compacted` bus event published from `compaction.ts`  | yes         |
-| `PermissionRequest`  | `permission.ask` plugin trigger and `Permission.Event.Asked`            | yes         |
+| `PermissionRequest`  | Dispatched inline from `Permission.ask` (a hook can `decision: "block"` or `permissionDecision: "deny"` to actually deny the request) | yes         |
 | `PermissionDenied`   | `Permission.Event.Replied` where `reply === "reject"`                   | yes         |
 | `Setup`              | Fired once when the synthetic Hooks plugin initializes                  | yes         |
 | `TaskCreated`        | Reserved alias of `SubagentStart`                                       | no          |
@@ -167,7 +167,7 @@ Spawn a sub-agent to handle the event. **v1 stub:** same status as `prompt`. The
 
 ## If filter
 
-The `if` field reuses OpenCode's [permission rule syntax](/docs/permissions#granular-rules-object-syntax). Patterns are matched via [`Wildcard.match`](/docs/permissions#wildcards):
+The `if` field uses a Claude-Code-style pattern syntax (`Bash(...)` for Bash tool calls, bare tool name for other tools), matched via [`Wildcard.match`](/docs/permissions#wildcards). Note: this is the Claude Code hook syntax, not OpenCode's own [permission rule syntax](/docs/permissions#granular-rules-object-syntax) (which uses `{ bash: { "git:*": "allow" } }` shaped objects). Some patterns look similar because both use `Wildcard.match` underneath.
 
 - `Bash(git:*)` matches Bash calls whose command starts with `git`. Internally the `:*)` suffix is rewritten to `*)` so the pattern becomes `Bash(git*)` before matching.
 - `Bash(git push --force*)` matches Bash calls starting with `git push --force`.
@@ -259,6 +259,7 @@ A non-JSON stdout (or a response without a leading `{`) is treated as a pass-thr
 - A variable is substituted **only if** its name appears in the hook's `allowedEnvVars` array.
 - Variables not in the whitelist resolve to the empty string regardless of whether they exist in the actual environment.
 - The empty string is also used when a whitelisted variable is unset.
+- Header keys are normalized to lowercase before merging with the default `content-type`, so a user-supplied `Content-Type` overrides the default rather than producing two header entries that differ only in case.
 
 ```json
 {
@@ -273,6 +274,8 @@ A non-JSON stdout (or a response without a leading `{`) is treated as a pass-thr
 ```
 
 In the example above `X-Token` resolves to the value of `OPENCODE_HOOK_TOKEN`, while `X-User` resolves to `""` because `USER` is not in `allowedEnvVars`, even though `USER` is normally set in the environment.
+
+The `url` field is **not** env-substituted in v1: `$VAR` and `${VAR}` are treated as literal characters in the URL. This is a deliberate choice to avoid giving a hook config the ability to redirect requests through environment-controlled hosts. If you need a per-environment endpoint, hardcode it in the appropriate config layer (global vs project) or template the entire `opencode.json` from your deployment tooling.
 
 ---
 
