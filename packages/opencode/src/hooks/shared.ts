@@ -1,6 +1,4 @@
-import * as Log from "@opencode-ai/core/util/log"
-
-const log = Log.create({ service: "hooks" })
+import { Exit, Schema } from "effect"
 
 // Default per-hook timeout when the user does not configure one.
 export const TIMEOUT_DEFAULT = 60_000
@@ -76,12 +74,11 @@ export function mapJsonToResult(parsed: Record<string, unknown>): DispatchResult
 }
 
 function parseJsonSafe(text: string): unknown {
-  try {
-    return JSON.parse(text)
-  } catch (err) {
-    log.warn("failed to parse hook output as JSON", { error: String(err) })
-    return undefined
-  }
+  // Effect Schema's UnknownFromJsonString decodes JSON strings into unknown
+  // values without a user-visible try/catch. Decode failures fall back to
+  // `undefined`, matching the prior behavior.
+  const exit = Schema.decodeUnknownExit(Schema.UnknownFromJsonString)(text)
+  return Exit.isSuccess(exit) ? exit.value : undefined
 }
 
 // Merge per-hook results in declaration order. Once any hook returns

@@ -26,7 +26,10 @@ function buildHeaders(hook: ConfigHooks.Http, env: Record<string, string | undef
   const allowed = new Set(hook.allowedEnvVars ?? [])
   const headers: Record<string, string> = { "content-type": "application/json" }
   for (const [key, value] of Object.entries(hook.headers ?? {})) {
-    headers[key] = substituteEnv(value, env, allowed)
+    // Normalize keys to lowercase so a user-supplied "Content-Type" overrides
+    // the default rather than producing two header entries that differ only
+    // in case.
+    headers[key.toLowerCase()] = substituteEnv(value, env, allowed)
   }
   return headers
 }
@@ -40,32 +43,34 @@ export async function execute(input: HttpExecuteInput): Promise<DispatchResult> 
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeout)
 
-  try {
-    const response = await fetch(hook.url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload),
-      signal: controller.signal,
+  // Single fetch chain: any failure (network error, abort, JSON parse) flows
+  // through `.catch()` to a non-blocking pass-through. Avoids a try/catch
+  // covering fetch + json + abort all at once.
+  const result = await fetch(hook.url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(payload),
+    signal: controller.signal,
+  })
+    .then(async (response) => {
+      if (!response.ok) {
+        log.warn("http hook returned non-2xx", { url: hook.url, status: response.status })
+        return defaultResult()
+      }
+      const contentType = response.headers.get("content-type") ?? ""
+      if (!contentType.includes("application/json")) {
+        // Non-JSON body is treated as pass-through; the dispatcher continues.
+        return defaultResult()
+      }
+      const parsed = (await response.json()) as unknown
+      if (!parsed || typeof parsed !== "object") return defaultResult()
+      return mapJsonToResult(parsed as Record<string, unknown>)
     })
-    clearTimeout(timer)
-
-    if (!response.ok) {
-      log.warn("http hook returned non-2xx", { url: hook.url, status: response.status })
+    .catch((err) => {
+      log.warn("http hook failed", { url: hook.url, error: String(err) })
       return defaultResult()
-    }
+    })
 
-    const contentType = response.headers.get("content-type") ?? ""
-    if (!contentType.includes("application/json")) {
-      // Non-JSON body is treated as pass-through; the dispatcher continues.
-      return defaultResult()
-    }
-
-    const parsed = (await response.json()) as unknown
-    if (!parsed || typeof parsed !== "object") return defaultResult()
-    return mapJsonToResult(parsed as Record<string, unknown>)
-  } catch (err) {
-    clearTimeout(timer)
-    log.warn("http hook failed", { url: hook.url, error: String(err) })
-    return defaultResult()
-  }
+  clearTimeout(timer)
+  return result
 }
