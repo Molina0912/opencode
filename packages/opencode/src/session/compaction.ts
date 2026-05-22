@@ -1,4 +1,3 @@
-import { BusEvent } from "@/bus/bus-event"
 import { Bus } from "@/bus"
 import * as Session from "./session"
 import { SessionID, MessageID, PartID } from "./schema"
@@ -23,13 +22,12 @@ import { SessionEvent } from "@opencode-ai/core/session-event"
 
 const log = Log.create({ service: "session.compaction" })
 
+// Re-export Session.Event.Compacted so existing callers (including tests)
+// can continue to reference `SessionCompaction.Event.Compacted` while the
+// actual `BusEvent.define("session.compacted", ...)` call lives in
+// session.ts alongside the other Session events.
 export const Event = {
-  Compacted: BusEvent.define(
-    "session.compacted",
-    Schema.Struct({
-      sessionID: SessionID,
-    }),
-  ),
+  Compacted: Session.Event.Compacted,
 }
 
 export const PRUNE_MINIMUM = 20_000
@@ -576,7 +574,7 @@ export const layer = Layer.effect(
             include: selected.tail_start_id,
           })
         }
-        yield* bus.publish(Event.Compacted, { sessionID: input.sessionID })
+        yield* bus.publish(Session.Event.Compacted, { sessionID: input.sessionID, summary: summary ?? "" })
       }
       return result
     })

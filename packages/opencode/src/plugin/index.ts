@@ -29,6 +29,9 @@ import { parsePluginSpecifier, readPluginId, readV1Plugin, resolvePluginId } fro
 import { registerAdapter } from "@/control-plane/adapters"
 import type { WorkspaceAdapter } from "@/control-plane/types"
 import { RuntimeFlags } from "@/effect/runtime-flags"
+import { Hooks as HooksService } from "@/hooks"
+import { ConfigHooks } from "@/config/hooks"
+import { make as makeHooksDispatchPlugin } from "./hooks"
 
 const log = Log.create({ service: "plugin" })
 
@@ -115,6 +118,7 @@ export const layer = Layer.effect(
     const bus = yield* Bus.Service
     const config = yield* Config.Service
     const flags = yield* RuntimeFlags.Service
+    const hooksSvc = yield* HooksService.Service
 
     const state = yield* InstanceState.make<State>(
       Effect.fn("Plugin.state")(function* (ctx) {
@@ -244,6 +248,46 @@ export const layer = Layer.effect(
           }).pipe(Effect.ignore)
         }
 
+        // Append the synthetic declarative-hooks plugin AFTER user plugins
+        // so user plugins still run first when order matters (e.g. they get
+        // to mutate tool args before the matcher's `if` filter is evaluated).
+        // Cache `hasHooks` per event at plugin init so the hot paths
+        // (chat.message, tool.execute.before) don't pay an Effect-bridge
+        // round trip on every call when no declarative hooks are configured.
+        //
+        // NOTE: This cache is built once from the merged config at init and
+        // is intentionally not invalidated. v1 has no config hot-reload; if
+        // hot-reload lands the cache must be recomputed (or replaced with a
+        // lazy lookup) so newly configured events register their handlers.
+        const hookEventCache = new Map<ConfigHooks.EventName, boolean>()
+        for (const event of ConfigHooks.HOOK_EVENTS) {
+          hookEventCache.set(event, !!cfg.hooks?.[event]?.length)
+        }
+        const hooksDispatchPlugin = makeHooksDispatchPlugin(
+          (event, dispatchInput) => bridge.promise(hooksSvc.dispatch(event, dispatchInput)),
+          (event) => hookEventCache.get(event) ?? false,
+        )
+        const dispatchHooks = yield* Effect.tryPromise({
+          try: () => hooksDispatchPlugin(input),
+          catch: (err) => {
+            log.error("failed to load hooks dispatch plugin", { error: err })
+          },
+        }).pipe(Effect.option)
+        if (dispatchHooks._tag === "Some") hooks.push(dispatchHooks.value)
+
+        // Fire Setup once during plugin init. This mirrors Claude Code's
+        // app-start hook and is intentionally fire-and-forget.
+        log.info("firing Setup hook")
+        bridge.fork(
+          hooksSvc
+            .dispatch("Setup", {
+              matcherTarget: "*",
+              ifTarget: "*",
+              payload: { time: Date.now() },
+            })
+            .pipe(Effect.asVoid),
+        )
+
         // Subscribe to bus events, fiber interrupted when scope closes
         yield* (yield* bus.subscribeAll()).pipe(
           Stream.runForEach((input) =>
@@ -251,6 +295,31 @@ export const layer = Layer.effect(
               for (const hook of hooks) {
                 void hook["event"]?.({ event: input as any })
               }
+              // Forward hook asyncRewake errors to Session.Event.Error so the
+              // UI / logs can react. The publish lives here (not inside the
+              // Hooks layer) to keep `@/hooks` free of any session schema
+              // dependency, which would create a Permission → Hooks → Session
+              // → Permission import cycle.
+              if (input.type === "hook.asyncRewakeError") {
+                const props = input.properties as { event?: string; stderr?: string }
+                bridge.fork(
+                  bus.publish(Session.Event.Error, {
+                    error: new NamedError.Unknown({
+                      message: `hooks.${props.event ?? "unknown"}: ${props.stderr ?? ""}`,
+                    }).toObject(),
+                  }),
+                )
+              }
+              // Hook dispatch runs in a detached fiber so the event delivery
+              // loop stays as fast as the original `Effect.sync` version. Tests
+              // that rely on event ordering (e.g. session.promptAsync timing in
+              // httpapi-sdk) shouldn't see additional latency from declarative
+              // hooks even when no hooks are configured.
+              const eventNames = busEventToHookName(input.type, input.properties)
+              if (!eventNames) return
+              const anyConfigured = eventNames.some((name) => hookEventCache.get(name))
+              if (!anyConfigured) return
+              bridge.fork(dispatchBusEvent(hooksSvc, input))
             }),
           ),
           Effect.forkScoped,
@@ -289,9 +358,107 @@ export const layer = Layer.effect(
 )
 
 export const defaultLayer = layer.pipe(
+  Layer.provide(HooksService.layer),
   Layer.provide(Bus.layer),
   Layer.provide(Config.defaultLayer),
   Layer.provide(RuntimeFlags.defaultLayer),
 )
+
+// Translate bus events into hook dispatches. Mapping mirrors
+// context.json `design_decisions.event_mapping`. Permission and InstanceDisposed
+// events have type-narrowed payloads accessed through the bus payload union.
+function dispatchBusEvent(hooksSvc: HooksService.Interface, payload: { type: string; properties: any }) {
+  return Effect.suspend(() => {
+    const props = payload.properties
+    const eventName = busEventToHookName(payload.type, props)
+    if (!eventName) return Effect.void
+    return Effect.gen(function* () {
+      // Read the cheap predicate first; if no hooks are configured we skip
+      // the full dispatch (which would otherwise allocate matcher walks for
+      // every bus event).
+      for (const name of eventName) {
+        const has = yield* hooksSvc.hasHooks(name)
+        if (!has) continue
+        yield* hooksSvc.dispatch(name, hookInputForBusEvent(name, props)).pipe(Effect.asVoid)
+      }
+    })
+  }).pipe(Effect.catchCause(() => Effect.void))
+}
+
+// Returns the list of HOOK_EVENTS to fire for a given bus event type, or
+// undefined if the bus event isn't mapped.
+function busEventToHookName(type: string, props: any): readonly ConfigHooks.EventName[] | undefined {
+  switch (type) {
+    case "session.created":
+      return ["SessionStart"]
+    case "session.error":
+      return ["StopFailure", "Notification"]
+    case "session.idle":
+      // `Session.Event.Idle` (status.ts) is the actual signal for assistant
+      // turn completion. The original `session.updated` gate read a non-existent
+      // `info.time.completed` field and so never fired.
+      return ["Stop"]
+    case "session.compacted":
+      return ["PostCompact"]
+    case "permission.replied":
+      // PermissionRequest is dispatched inline from `permission.ask` so a
+      // hook block can actually deny the request. Only the rejection event
+      // remains on the bus subscription path.
+      return props?.reply === "reject" ? ["PermissionDenied"] : undefined
+    case "server.instance.disposed":
+      return ["SessionEnd"]
+    default:
+      return undefined
+  }
+}
+
+function hookInputForBusEvent(event: ConfigHooks.EventName, props: any): HooksService.DispatchInput {
+  switch (event) {
+    case "SessionStart":
+      return {
+        matcherTarget: "*",
+        ifTarget: "*",
+        payload: { session_id: props.sessionID },
+      }
+    case "StopFailure":
+    case "Notification":
+      return {
+        matcherTarget: "*",
+        ifTarget: "*",
+        payload: { session_id: props.sessionID, error: props.error },
+      }
+    case "Stop":
+      return {
+        matcherTarget: "*",
+        ifTarget: "*",
+        payload: { session_id: props.sessionID },
+      }
+    case "PostCompact":
+      return {
+        matcherTarget: "*",
+        ifTarget: "*",
+        payload: { session_id: props.sessionID, summary: props.summary },
+      }
+    case "PermissionDenied":
+      return {
+        matcherTarget: "*",
+        ifTarget: "*",
+        payload: { session_id: props.sessionID, request_id: props.requestID },
+      }
+    case "SessionEnd":
+      return {
+        matcherTarget: "*",
+        ifTarget: "*",
+        payload: { directory: props.directory },
+      }
+    default:
+      return { matcherTarget: "*", ifTarget: "*", payload: {} }
+  }
+}
+
+// `Permission.RejectedError` is referenced from the synthetic plugin
+// (packages/opencode/src/plugin/hooks.ts) via the `@/permission` import. It
+// is constructed when a hook returns `decision: "block"` from the
+// `tool.execute.before` handler.
 
 export * as Plugin from "."

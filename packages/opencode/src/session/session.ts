@@ -367,6 +367,13 @@ export const Event = {
       error: MessageV2.Assistant.fields.error,
     }),
   ),
+  Compacted: BusEvent.define(
+    "session.compacted",
+    Schema.Struct({
+      sessionID: SessionID,
+      summary: Schema.String,
+    }),
+  ),
 }
 
 export function plan(input: { slug: string; time: { created: number } }, instance: InstanceContext) {

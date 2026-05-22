@@ -1,0 +1,377 @@
+---
+title: Hooks
+description: Run declarative hooks on lifecycle events.
+---
+
+Hooks let you wire shell commands, HTTP endpoints, and (in stub form) prompts and sub-agents into OpenCode lifecycle events. They are configured declaratively in `opencode.json` and run inside OpenCode itself, so you do not need to author or install a plugin to react to a tool call, a session start, or a permission prompt.
+
+The design follows the [Claude Code hooks contract](https://docs.claude.com/en/docs/claude-code/hooks) closely: the same event names, the same JSON I/O on stdin/stdout, the same exit-code semantics for `command` hooks, and the same `decision: "block"` JSON shape.
+
+---
+
+## Locations
+
+Hooks are part of the regular OpenCode config and follow the same [precedence rules](/docs/config#precedence-order). You can put them in:
+
+- `~/.config/opencode/opencode.json` — global, applies to every project
+- `<repo>/opencode.json` or `<repo>/.opencode/opencode.json` — per-project
+- `OPENCODE_CONFIG_CONTENT` — runtime override
+
+Hook arrays from each layer are merged together; later layers do not replace earlier ones, they append.
+
+```json title="opencode.json"
+{
+  "$schema": "https://opencode.ai/config.json",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "tee -a ~/.opencode-bash.log" }]
+      }
+    ]
+  }
+}
+```
+
+The top-level shape is `Record<EventName, Matcher[]>`. Each `Matcher` has an optional `matcher` glob and an array of `hooks`.
+
+---
+
+## Events
+
+The schema accepts every event name listed below. The **Wired in v1** column shows whether OpenCode actually fires the event today; entries marked `no` parse successfully but never trigger and are documented in [Limitations](#limitations).
+
+| Event                | OpenCode source                                                         | Wired in v1 |
+| -------------------- | ----------------------------------------------------------------------- | ----------- |
+| `PreToolUse`         | `tool.execute.before` plugin trigger (matcher = tool name)              | yes         |
+| `PostToolUse`        | `tool.execute.after` on success (matcher = tool name)                   | yes         |
+| `PostToolUseFailure` | `tool.execute.after` on failure (re-fired from `failToolCall`)          | yes         |
+| `Notification`       | `Session.Event.Error` (general) and future notification bus events      | yes         |
+| `UserPromptSubmit`   | `chat.message` plugin trigger (matcher = agent or `*`)                  | yes         |
+| `SessionStart`       | `Session.Event.Created`                                                 | yes         |
+| `SessionEnd`         | `InstanceDisposed` (matched on directory)                               | yes         |
+| `Stop`               | `Session.Event.Idle` (assistant turn completion)                        | yes         |
+| `StopFailure`        | `Session.Event.Error`                                                   | yes         |
+| `SubagentStart`      | `tool.execute.before` filtered to TaskTool (matcher = `task`)           | yes         |
+| `SubagentStop`       | `tool.execute.after` filtered to TaskTool (matcher = `task`)            | yes         |
+| `PreCompact`         | `experimental.session.compacting` plugin trigger                        | yes         |
+| `PostCompact`        | New `Session.Event.Compacted` bus event published from `compaction.ts`  | yes         |
+| `PermissionRequest`  | Dispatched inline from `Permission.ask` (a hook can `decision: "block"` or `permissionDecision: "deny"` to actually deny the request) | yes         |
+| `PermissionDenied`   | `Permission.Event.Replied` where `reply === "reject"`                   | yes         |
+| `Setup`              | Fired once when the synthetic Hooks plugin initializes                  | yes         |
+| `TaskCreated`        | Reserved alias of `SubagentStart`                                       | no          |
+| `TaskCompleted`      | Reserved alias of `SubagentStop`                                        | no          |
+| `TeammateIdle`       | Reserved; OpenCode has no teammate concept yet                          | no          |
+| `Elicitation`        | Reserved for future MCP elicitation                                     | no          |
+| `ElicitationResult`  | Reserved for future MCP elicitation                                     | no          |
+| `ConfigChange`       | Reserved; Config service has no change event                            | no          |
+| `WorktreeCreate`     | Reserved; worktree creation is not yet on the bus                       | no          |
+| `WorktreeRemove`     | Reserved; worktree removal is not yet on the bus                        | no          |
+| `InstructionsLoaded` | Reserved; instruction loading happens during config merge               | no          |
+| `CwdChanged`         | Reserved                                                                | no          |
+| `FileChanged`        | Reserved; file watcher exists but does not emit a public bus event      | no          |
+
+---
+
+## Hook types
+
+Each entry in a `Matcher.hooks` array is one of four kinds, discriminated by `type`.
+
+### `command`
+
+Spawns a shell command and parses its stdout as JSON.
+
+```json
+{
+  "type": "command",
+  "command": "prettier --write $(jq -r .tool_input.file_path)",
+  "shell": "bash -c",
+  "timeout": 30000,
+  "if": "Write",
+  "once": false,
+  "async": false,
+  "asyncRewake": false,
+  "statusMessage": "Formatting"
+}
+```
+
+| Field           | Type    | Notes                                                            |
+| --------------- | ------- | ---------------------------------------------------------------- |
+| `command`       | string  | Required. Run via `sh -c` by default.                            |
+| `shell`         | string  | Optional. Override the shell, e.g. `"bash -c"`, `"zsh -c"`.      |
+| `timeout`       | number  | Milliseconds. Defaults to `60000`.                               |
+| `if`            | string  | Permission-rule pattern; see [If filter](#if-filter).            |
+| `once`          | boolean | Run at most once per session.                                    |
+| `async`         | boolean | Fire and forget. The hook cannot block or modify input.          |
+| `asyncRewake`   | boolean | Fire and forget; on exit code 2 publish a `Session.Event.Error`. |
+| `statusMessage` | string  | Status text shown while the hook is running.                     |
+
+The hook receives the JSON [input contract](#hook-input) on stdin. Sync hooks block the event until they exit. Exit code semantics:
+
+- `0` — success. `stdout` is parsed as JSON if it starts with `{`; otherwise it is treated as a no-op.
+- `2` — block. The dispatcher sets `decision: "block"` with `stderr` as the reason and stops further hooks for the event.
+- other non-zero — logged as a warning, treated as non-blocking.
+
+### `http`
+
+Posts the JSON payload to a URL. The response is parsed as JSON if its `Content-Type` is `application/json`.
+
+```json
+{
+  "type": "http",
+  "url": "https://hooks.example.com/opencode",
+  "headers": { "X-Token": "$OPENCODE_HOOK_TOKEN" },
+  "allowedEnvVars": ["OPENCODE_HOOK_TOKEN"],
+  "timeout": 5000
+}
+```
+
+| Field            | Type     | Notes                                                                       |
+| ---------------- | -------- | --------------------------------------------------------------------------- |
+| `url`            | string   | Required. The endpoint receives a `POST` with the JSON payload as the body. |
+| `headers`        | object   | Optional. Values support `$VAR` and `${VAR}` substitution.                  |
+| `allowedEnvVars` | string[] | Whitelist of env variable names available for substitution.                 |
+| `timeout`        | number   | Milliseconds. Defaults to `60000`.                                          |
+| `if`, `once`     |          | Same as `command`.                                                          |
+
+See [HTTP environment variables](#http-environment-variables) for substitution rules.
+
+### `prompt`
+
+Run a one-shot LLM prompt and parse its output for control flow. **v1 stub:** the schema parses and the dispatcher routes prompt hooks, but the executor is currently a no-op that emits a warning. Full LLM invocation is deferred to a follow-up that wires hooks through TaskTool. Track progress on the issue tracker.
+
+```json
+{
+  "type": "prompt",
+  "prompt": "Decide whether $ARGUMENTS should be denied. Reply JSON: {\"decision\":\"block\"|\"allow\"}.",
+  "model": "anthropic/claude-haiku-4-5",
+  "timeout": 30000
+}
+```
+
+`prompt` and `agent` hooks are restricted to `PreToolUse`, `PostToolUse`, and `PermissionRequest` (the only events with enough session/messageID context to invoke a model). Configuring them on other events is allowed by the schema but skipped at dispatch time with a warning log.
+
+### `agent`
+
+Spawn a sub-agent to handle the event. **v1 stub:** same status as `prompt`. The schema accepts the configuration; full invocation through TaskTool is deferred.
+
+```json
+{
+  "type": "agent",
+  "prompt": "Audit the tool call $ARGUMENTS for secrets.",
+  "model": "anthropic/claude-sonnet-4-5"
+}
+```
+
+---
+
+## If filter
+
+The `if` field uses a Claude-Code-style pattern syntax (`Bash(...)` for Bash tool calls, bare tool name for other tools), matched via [`Wildcard.match`](/docs/permissions#wildcards). Note: this is the Claude Code hook syntax, not OpenCode's own [permission rule syntax](/docs/permissions#granular-rules-object-syntax) (which uses `{ bash: { "git:*": "allow" } }` shaped objects). Some patterns look similar because both use `Wildcard.match` underneath.
+
+- `Bash(git:*)` matches Bash calls whose command starts with `git`. Internally the `:*)` suffix is rewritten to `*)` so the pattern becomes `Bash(git*)` before matching.
+- `Bash(git push --force*)` matches Bash calls starting with `git push --force`.
+- `Read` matches any Read tool call (no command suffix).
+- `Edit` matches any Edit call.
+
+The dispatcher constructs the match target from the hook payload:
+
+- For Bash tool calls: `Bash(${command})`, where the command is taken from `tool_input.command`.
+- For other tool calls: `${tool}` (just the tool name).
+- For non-tool events: `*` so any wildcard-only pattern matches.
+
+If `if` is omitted, the hook always runs.
+
+---
+
+## Hook input
+
+Sync hooks receive a JSON object on stdin (or as the POST body for `http` hooks, or substituted into `$ARGUMENTS` for `prompt`/`agent` hooks). The shape that the dispatcher constructs is:
+
+```json
+{
+  "session_id": "ses_01HZX7...",
+  "tool_name": "Bash",
+  "tool_input": { "command": "git status" },
+  "tool_response": { "stdout": "...", "exit": 0 }
+}
+```
+
+`tool_response` is only populated for `PostToolUse` and `PostToolUseFailure`. For non-tool events (`SessionStart`, `UserPromptSubmit`, etc.) only the fields the synthetic plugin can compute are present; the rest are omitted.
+
+---
+
+## Hook output
+
+A sync `command` or `http` hook can return a JSON object on stdout (or in the response body) to control OpenCode. Every field is optional and defaults shown below match `defaultResult()` in `packages/opencode/src/hooks/shared.ts`.
+
+```json
+{
+  "decision": "block",
+  "continue": false,
+  "reason": "force-push blocked",
+  "systemMessage": "Pushed to read-only branch.",
+  "suppressOutput": true,
+  "stopReason": "policy",
+  "hookSpecificOutput": {
+    "additionalContext": "Inject this into the next assistant turn.",
+    "permissionDecision": "deny",
+    "permissionDecisionReason": "Branch is protected.",
+    "updatedInput": { "command": "git status" }
+  }
+}
+```
+
+| Field                                         | Effect                                                                                                                                                                 |
+| --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `decision: "block"`                           | Sets `blocked: true` on the dispatch result. The dispatcher stops further hooks for the event and the originating call (tool execution, permission, etc.) is rejected. |
+| `continue: false`                             | Halts the assistant loop. Defaults to `true`.                                                                                                                          |
+| `reason`                                      | Free-form reason; surfaced as the rejection error message when `blocked` is true.                                                                                      |
+| `systemMessage`                               | Surfaced to the user as a system message.                                                                                                                              |
+| `suppressOutput`                              | Hide the hook's own output in the UI.                                                                                                                                  |
+| `stopReason`                                  | Reason string forwarded to `Stop` listeners.                                                                                                                           |
+| `hookSpecificOutput.additionalContext`        | Appended to the session as additional context for the next assistant turn. Multiple hooks have their `additionalContext` joined with newlines.                         |
+| `hookSpecificOutput.permissionDecision`       | One of `"allow"`, `"deny"`, `"ask"`. For `PermissionRequest` events, `"deny"` rejects the request and stops further hooks.                                             |
+| `hookSpecificOutput.permissionDecisionReason` | Reason associated with the permission decision.                                                                                                                        |
+| `hookSpecificOutput.updatedInput`             | New value used as the tool input for `PreToolUse`, replacing the original `tool_input`.                                                                                |
+
+A non-JSON stdout (or a response without a leading `{`) is treated as a pass-through and leaves all defaults in place. `stderr` content is surfaced as `reason` for diagnostics on a non-blocking exit.
+
+---
+
+## Async and once semantics
+
+| Field               | Behavior                                                                                                                                                                                                                                                       |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `async: true`       | Spawn the command and return immediately. The hook cannot influence control flow. Use this for fire-and-forget logging or notifications.                                                                                                                       |
+| `asyncRewake: true` | Same as `async`, but on exit code 2 the dispatcher publishes a `Session.Event.Error` carrying the hook's `stderr` so the UI and logs can react. The model rewake itself (re-running the agent loop with the stderr as a synthetic message) is deferred for v1. |
+| `once: true`        | Run the hook at most once per OpenCode instance. The dispatcher tracks fired hooks in a per-instance `Set` keyed on the hook config object. Useful for `SessionStart` hooks that should only run on the first session.                                         |
+
+`async` and `asyncRewake` are mutually independent of `once`; you can combine them.
+
+---
+
+## HTTP environment variables
+
+`http` hook headers support shell-style substitution against a strict whitelist:
+
+- `$NAME` and `${NAME}` are both substituted.
+- A variable is substituted **only if** its name appears in the hook's `allowedEnvVars` array.
+- Variables not in the whitelist resolve to the empty string regardless of whether they exist in the actual environment.
+- The empty string is also used when a whitelisted variable is unset.
+- Header keys are normalized to lowercase before merging with the default `content-type`, so a user-supplied `Content-Type` overrides the default rather than producing two header entries that differ only in case.
+
+```json
+{
+  "type": "http",
+  "url": "https://hooks.example.com/opencode",
+  "headers": {
+    "X-Token": "$OPENCODE_HOOK_TOKEN",
+    "X-User": "${USER}"
+  },
+  "allowedEnvVars": ["OPENCODE_HOOK_TOKEN"]
+}
+```
+
+In the example above `X-Token` resolves to the value of `OPENCODE_HOOK_TOKEN`, while `X-User` resolves to `""` because `USER` is not in `allowedEnvVars`, even though `USER` is normally set in the environment.
+
+The `url` field is **not** env-substituted in v1: `$VAR` and `${VAR}` are treated as literal characters in the URL. This is a deliberate choice to avoid giving a hook config the ability to redirect requests through environment-controlled hosts. If you need a per-environment endpoint, hardcode it in the appropriate config layer (global vs project) or template the entire `opencode.json` from your deployment tooling.
+
+---
+
+## Examples
+
+### Auto-format on `PostToolUse`
+
+Run `prettier --write` after every `Write` or `Edit` so the working tree always reflects what the model intended.
+
+```json title="opencode.json"
+{
+  "$schema": "https://opencode.ai/config.json",
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "jq -r .tool_input.file_path | xargs -r prettier --write",
+            "timeout": 30000,
+            "statusMessage": "Formatting"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+### Log every Bash command on `PreToolUse`
+
+```json title="opencode.json"
+{
+  "$schema": "https://opencode.ai/config.json",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "jq -c . >> ~/.opencode-bash.log",
+            "async": true
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+The hook is `async`, so it never blocks the tool call; it just appends the JSON payload to a log file.
+
+### Block destructive `git push --force`
+
+Use the `if` filter to scope the hook to one specific Bash command shape, then return `decision: "block"`.
+
+```json title="opencode.json"
+{
+  "$schema": "https://opencode.ai/config.json",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "if": "Bash(git push --force*)",
+            "command": "echo '{\"decision\":\"block\",\"reason\":\"force-push blocked\"}'"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+The `if` pattern is rewritten to `Bash(git push --force*)` and matched against `Bash(${command})` constructed from `tool_input.command`. A non-matching `git push` (without `--force`) passes through unchanged.
+
+---
+
+## Limitations
+
+The following events parse successfully but are not yet wired to an OpenCode source. Configuring them is harmless; they simply never fire:
+
+- `TeammateIdle`
+- `Elicitation`
+- `ElicitationResult`
+- `ConfigChange`
+- `WorktreeCreate`
+- `WorktreeRemove`
+- `InstructionsLoaded`
+- `CwdChanged`
+- `FileChanged`
+
+`prompt` and `agent` hooks parse and dispatch, but the executors are v1 stubs that warn-log and return without invoking a model. Full LLM invocation is deferred to a follow-up that wires the executors through TaskTool.
+
+The `asyncRewake` exit-code-2 path publishes a `Session.Event.Error` so the UI can react, but it does not yet auto-resume the model loop with the stderr as a synthetic message.
